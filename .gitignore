@@ -1,0 +1,6 @@
+bin/
+obj/
+publish/
+*.user
+config.json
+PROJECT_SESSION_SUMMARY.md

@@ -1,0 +1,117 @@
+using QBitRemoteHandler.Models;
+using QBitRemoteHandler.Services;
+
+namespace QBitRemoteHandler.UI;
+
+public sealed class AddTorrentForm : Form
+{
+    private readonly TorrentSource source;
+    private readonly AppConfig config;
+    private readonly ConfigStore store;
+    private QBittorrentClient? client;
+    private readonly ComboBox category = new() { Width = 300, DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly TextBox savePath = new() { Width = 300 };
+    private readonly TextBox tags = new() { Width = 300 };
+    private readonly CheckBox paused = new() { Text = "Add paused", AutoSize = true };
+    private readonly Button add = new() { Text = "Add", AutoSize = true, Enabled = false };
+    private Dictionary<string, string> categories = new();
+
+    public AddTorrentForm(TorrentSource source, AppConfig config, ConfigStore store)
+    {
+        this.source = source;
+        this.config = config;
+        this.store = store;
+        Text = "Add to qBittorrent";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterScreen;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+        savePath.Text = config.DefaultSavePath;
+        tags.Text = string.Join(", ", config.DefaultTags);
+        paused.Checked = config.StartPaused;
+        category.SelectedIndexChanged += (_, _) => UpdatePathState();
+        add.Click += async (_, _) => await AddAsync();
+        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var settings = new Button { Text = "Settings", AutoSize = true };
+        settings.Click += (_, _) => { using var form = new SettingsForm(config, store); form.ShowDialog(this); };
+
+        var sourceText = new TextBox { Width = 420, ReadOnly = true, Text = DisplaySource() };
+        var layout = new TableLayoutPanel { Padding = new Padding(12), AutoSize = true, ColumnCount = 2 };
+        layout.Controls.Add(new Label { Text = "Torrent", AutoSize = true }, 0, 0); layout.Controls.Add(sourceText, 1, 0);
+        layout.Controls.Add(new Label { Text = "Category", AutoSize = true }, 0, 1); layout.Controls.Add(category, 1, 1);
+        layout.Controls.Add(new Label { Text = "Save path", AutoSize = true }, 0, 2); layout.Controls.Add(savePath, 1, 2);
+        layout.Controls.Add(new Label { Text = "Tags", AutoSize = true }, 0, 3); layout.Controls.Add(tags, 1, 3);
+        layout.Controls.Add(paused, 1, 4);
+        var buttons = new FlowLayoutPanel { AutoSize = true };
+        buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, 5);
+        Controls.Add(layout);
+        AcceptButton = add;
+        CancelButton = cancel;
+        Shown += async (_, _) => await LoadRemoteDataAsync();
+    }
+
+    private string DisplaySource()
+    {
+        if (!source.IsMagnet) return Path.GetFileName(source.Value);
+        var match = System.Text.RegularExpressions.Regex.Match(source.Value, "[?&]dn=([^&]+)");
+        return match.Success ? Uri.UnescapeDataString(match.Groups[1].Value.Replace('+', ' ')) : "Magnet link";
+    }
+
+    private async Task LoadRemoteDataAsync()
+    {
+        try
+        {
+            client = new QBittorrentClient(config);
+            await client.LoginAsync(config.Username, ConfigStore.Unprotect(config.EncryptedPassword));
+            categories = await client.GetCategoriesAsync();
+            var availableTags = await client.GetTagsAsync();
+            category.Items.Add("(No category)");
+            foreach (var name in categories.Keys.OrderBy(x => x)) category.Items.Add(name);
+            var wanted = config.RememberLastCategory ? config.DefaultCategory : "";
+            category.SelectedItem = categories.ContainsKey(wanted) ? wanted : "(No category)";
+            if (availableTags.Length > 0 && tags.Text.Length == 0) tags.PlaceholderText = string.Join(", ", availableTags);
+            add.Enabled = true;
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Connection failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    private void UpdatePathState()
+    {
+        var selected = category.SelectedItem?.ToString() ?? "";
+        var categorized = selected != "(No category)" && categories.TryGetValue(selected, out var path);
+        if (categorized) savePath.Text = path!;
+        else if (!savePath.Enabled) savePath.Text = config.DefaultSavePath;
+        savePath.Enabled = !categorized;
+    }
+
+    private async Task AddAsync()
+    {
+        if (client is null) return;
+        try
+        {
+            add.Enabled = false;
+            var selected = category.SelectedItem?.ToString() ?? "";
+            if (selected == "(No category)") selected = "";
+            await client.AddAsync(source, selected, savePath.Text, tags.Text, paused.Checked);
+            if (config.RememberLastCategory) config.DefaultCategory = selected;
+            config.StartPaused = paused.Checked;
+            store.Save(config);
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            add.Enabled = true;
+            MessageBox.Show(this, ex.Message, "Unable to add torrent", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) client?.Dispose();
+        base.Dispose(disposing);
+    }
+}
