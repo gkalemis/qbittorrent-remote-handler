@@ -52,6 +52,18 @@ Verify the result in the remote WebUI. **Cancel** does not submit anything.
 The connection-test button currently checks HTTP success only; loading
 categories and successfully submitting a torrent provide a stronger check.
 
+## Local torrent-file cleanup
+
+For local `.torrent` files, **Delete .torrent file after successful add** starts
+checked each time. Uncheck it to keep that one file; the choice is not saved.
+The checkbox is omitted for magnet links. Only the source `.torrent` file is
+deleted, never the downloaded content. Deletion is permanent.
+
+A file is removed only after a confirmed add or an approved, successful tracker
+refresh. Cancelling, declining a refresh, or a failed operation keeps the file.
+If the file changes during submission or deletion fails, the app reports that
+it was kept without retrying the successful server operation.
+
 ## Duplicate torrents and start state
 
 - **Add paused** starts unchecked for every dialog. Checking it affects only

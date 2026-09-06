@@ -12,6 +12,7 @@ internal static class Tests
     [STAThread]
     private static void Main()
     {
+        CleanupTests();
         MetadataTests();
         ApiTests().GetAwaiter().GetResult();
         var config = JsonSerializer.Deserialize<AppConfig>("{\"StartPaused\":true}")!;
@@ -21,6 +22,39 @@ internal static class Tests
         Check(!JsonSerializer.Serialize(config).Contains("StartPaused"), "paused state is not serialized");
         Console.WriteLine($"Passed {passed} regression checks.");
     }
+    private static void CleanupTests()
+    {
+        var file = Path.Combine(Path.GetTempPath(), "cleanup-" + Guid.NewGuid() + ".torrent");
+        try
+        {
+            File.WriteAllText(file, "synthetic fixture");
+            var source = new TorrentSource(file, false);
+            var cleanup = TorrentFileCleanup.Capture(source)!;
+            cleanup.Complete(false, true);
+            Check(File.Exists(file), "failed or cancelled operation keeps file");
+            cleanup.Complete(true, false);
+            Check(File.Exists(file), "unchecked cleanup keeps file");
+            File.WriteAllText(file, "changed fixture");
+            Check(cleanup.Complete(true, true) is not null && File.Exists(file), "changed file is preserved");
+            cleanup = TorrentFileCleanup.Capture(source)!;
+            using (var locked = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+                Check(cleanup.Complete(true, true) is not null, "locked file yields cleanup warning");
+            Check(File.Exists(file), "locked file remains");
+            Check(cleanup.Complete(true, true) is null && !File.Exists(file), "successful cleanup deletes only source file");
+            Check(cleanup.Complete(true, true) is null, "already removed file is harmless");
+            Check(TorrentFileCleanup.Capture(new("magnet:?xt=urn:btih:" + new string('a', 40), true)) is null, "magnets have no file cleanup");
+            using var first = new AddTorrentForm(source, new(), new());
+            var checkbox = Descendants(first).OfType<CheckBox>().Single(c => c.Text.StartsWith("Delete .torrent"));
+            Check(checkbox.Checked, "cleanup starts checked");
+            checkbox.Checked = false;
+            using var second = new AddTorrentForm(source, new(), new());
+            Check(Descendants(second).OfType<CheckBox>().Single(c => c.Text.StartsWith("Delete .torrent")).Checked, "cleanup choice is not remembered");
+            using var magnetForm = new AddTorrentForm(new("magnet:?xt=urn:btih:" + new string('a', 40), true), new(), new());
+            Check(!Descendants(magnetForm).OfType<CheckBox>().Any(c => c.Text.StartsWith("Delete .torrent")), "magnet dialog omits cleanup control");
+        }
+        finally { if (File.Exists(file)) File.Delete(file); }
+    }
+
     private static IEnumerable<Control> Descendants(Control parent)
     {
         foreach (Control child in parent.Controls)
@@ -106,6 +140,14 @@ internal static class Tests
         try { await conflict.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false); }
         catch (TorrentConflictException) { caught = true; }
         Check(caught, "409 stays distinguishable from other failures");
+        foreach (var body in new[] { "Fails.", "", "Ok." })
+        {
+            using var reply = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(_ => Task.FromResult(Json(body))));
+            bool success = true;
+            try { await reply.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false); }
+            catch (InvalidOperationException) { success = false; }
+            Check(success == (body == "Ok."), "submission requires explicit success acknowledgement");
+        }
     }
     private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
     private sealed class FakeHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler

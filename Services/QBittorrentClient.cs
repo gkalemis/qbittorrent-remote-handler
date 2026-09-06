@@ -121,6 +121,8 @@ public sealed class QBittorrentClient : IDisposable
         using var response = await client.PostAsync("api/v2/torrents/add", form);
         if (response.StatusCode == HttpStatusCode.Conflict) throw new TorrentConflictException();
         EnsureSuccess(response, "torrent submission");
+        if ((await response.Content.ReadAsStringAsync()).Trim() != "Ok.")
+            throw new InvalidOperationException("qBittorrent did not confirm that the torrent was added. The local file has been kept.");
     }
 
     private static void EnsureSuccess(HttpResponseMessage response, string operation)

@@ -13,6 +13,8 @@ public sealed class AddTorrentForm : Form
     private readonly TextBox savePath = new() { Width = 300 };
     private readonly TextBox tags = new() { Width = 300 };
     private readonly CheckBox paused = new() { Text = "Add paused", AutoSize = true };
+    private readonly CheckBox removeFile = new() { Text = "Delete .torrent file after successful add", AutoSize = true, Checked = true };
+    private TorrentFileCleanup? cleanup;
     private readonly Button add = new() { Text = "Add", AutoSize = true, Enabled = false };
     private Dictionary<string, string> categories = new();
 
@@ -46,8 +48,9 @@ public sealed class AddTorrentForm : Form
         layout.Controls.Add(new Label { Text = "Save path", AutoSize = true }, 0, 2); layout.Controls.Add(savePath, 1, 2);
         layout.Controls.Add(new Label { Text = "Tags", AutoSize = true }, 0, 3); layout.Controls.Add(tags, 1, 3);
         layout.Controls.Add(paused, 1, 4);
+        if (!source.IsMagnet) layout.Controls.Add(removeFile, 1, 5);
         var buttons = new FlowLayoutPanel { AutoSize = true };
-        buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, 5);
+        buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, source.IsMagnet ? 5 : 6);
         Controls.Add(layout);
         AcceptButton = add;
         CancelButton = cancel;
@@ -97,6 +100,7 @@ public sealed class AddTorrentForm : Form
             add.Enabled = false;
             var selected = category.SelectedItem?.ToString() ?? "";
             if (selected == "(No category)") selected = "";
+            cleanup = TorrentFileCleanup.Capture(source);
             var metadata = TorrentMetadata.Read(source);
             var existing = await client.FindExistingAsync(metadata);
             if (existing is not null)
@@ -116,10 +120,15 @@ public sealed class AddTorrentForm : Form
                 await OfferTrackerRefreshAsync(existing, metadata);
                 return;
             }
+            if (IsDisposed) return;
             if (config.RememberLastCategory) config.DefaultCategory = selected;
-            store.Save(config);
-            DialogResult = DialogResult.OK;
-            Close();
+            try { store.Save(config); }
+            catch (Exception)
+            {
+                MessageBox.Show(this, "Torrent added successfully, but preferences could not be saved.",
+                    "Preferences not saved", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            FinishSuccessfulOperation("Torrent added successfully.");
         }
         catch (Exception ex)
         {
@@ -137,8 +146,19 @@ public sealed class AddTorrentForm : Form
             "Torrent already exists", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) return;
         await client!.RefreshTrackersAsync(existing, metadata);
+        if (IsDisposed) return;
         MessageBox.Show(this, "Trackers updated and reannounce requested.", "Trackers refreshed",
             MessageBoxButtons.OK, MessageBoxIcon.Information);
+        FinishSuccessfulOperation("Trackers refreshed successfully.");
+    }
+
+    private void FinishSuccessfulOperation(string successMessage)
+    {
+        if (IsDisposed) return;
+        var warning = cleanup?.Complete(succeeded: true, remove: removeFile.Checked);
+        if (warning is not null)
+            MessageBox.Show(this, successMessage + "\n\n" + warning, "Local file kept",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
         DialogResult = DialogResult.OK;
         Close();
     }
