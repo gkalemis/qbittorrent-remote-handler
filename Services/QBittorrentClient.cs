@@ -10,10 +10,10 @@ public sealed class QBittorrentClient : IDisposable
     private readonly HttpClient client;
     private readonly Uri baseUri;
 
-    public QBittorrentClient(AppConfig config)
+    public QBittorrentClient(AppConfig config, HttpMessageHandler? handler = null)
     {
         baseUri = ConfigStore.ValidateServerUrl(config.ServerUrl);
-        client = new HttpClient(new HttpClientHandler { CookieContainer = new CookieContainer() })
+        client = new HttpClient(handler ?? new HttpClientHandler { CookieContainer = new CookieContainer() })
         {
             BaseAddress = baseUri,
             Timeout = TimeSpan.FromSeconds(15)
@@ -50,6 +50,48 @@ public sealed class QBittorrentClient : IDisposable
         return await response.Content.ReadFromJsonAsync<string[]>() ?? [];
     }
 
+    public async Task<ExistingTorrent?> FindExistingAsync(TorrentMetadata metadata)
+    {
+        // Deliberately omit category filters: identity is global across the server.
+        using var response = await client.GetAsync("api/v2/torrents/info?filter=all");
+        EnsureSuccess(response, "duplicate check");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        foreach (var torrent in json.RootElement.EnumerateArray())
+        {
+            string Get(string name) => torrent.TryGetProperty(name, out var item) ? item.GetString() ?? "" : "";
+            var id = Get("hash");
+            if (metadata.Hashes.Any(hash =>
+                hash.Equals(id, StringComparison.OrdinalIgnoreCase) ||
+                hash.Equals(Get("infohash_v1"), StringComparison.OrdinalIgnoreCase) ||
+                hash.Equals(Get("infohash_v2"), StringComparison.OrdinalIgnoreCase) ||
+                (hash.Length == 64 && hash[..40].Equals(id, StringComparison.OrdinalIgnoreCase))))
+                return new ExistingTorrent(id, Get("name"), Get("category"));
+        }
+        return null;
+    }
+
+    public async Task RefreshTrackersAsync(ExistingTorrent torrent, TorrentMetadata metadata)
+    {
+        using var response = await client.GetAsync("api/v2/torrents/trackers?hash=" + Uri.EscapeDataString(torrent.Hash));
+        EnsureSuccess(response, "tracker lookup");
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var known = json.RootElement.EnumerateArray()
+            .Select(t => t.GetProperty("url").GetString() ?? "").ToHashSet(StringComparer.Ordinal);
+        var missing = metadata.Trackers.Where(t => !known.Contains(t)).ToArray();
+        if (missing.Length > 0)
+        {
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["hash"] = torrent.Hash, ["urls"] = string.Join("\n", missing)
+            });
+            using var added = await client.PostAsync("api/v2/torrents/addTrackers", content);
+            EnsureSuccess(added, "tracker update");
+        }
+        using var announceContent = new FormUrlEncodedContent(new Dictionary<string, string> { ["hashes"] = torrent.Hash });
+        using var announced = await client.PostAsync("api/v2/torrents/reannounce", announceContent);
+        EnsureSuccess(announced, "tracker reannounce");
+    }
+
     public async Task AddAsync(TorrentSource source, string category, string savePath,
         string tags, bool startPaused)
     {
@@ -77,6 +119,7 @@ public sealed class QBittorrentClient : IDisposable
         form.Add(new StringContent(startPaused ? "true" : "false"), "stopped");
 
         using var response = await client.PostAsync("api/v2/torrents/add", form);
+        if (response.StatusCode == HttpStatusCode.Conflict) throw new TorrentConflictException();
         EnsureSuccess(response, "torrent submission");
     }
 
@@ -87,4 +130,11 @@ public sealed class QBittorrentClient : IDisposable
     }
 
     public void Dispose() => client.Dispose();
+}
+
+public sealed record ExistingTorrent(string Hash, string Name, string Category);
+
+public sealed class TorrentConflictException : InvalidOperationException
+{
+    public TorrentConflictException() : base("qBittorrent rejected the submission (HTTP 409). No matching existing torrent could be confirmed.") { }
 }

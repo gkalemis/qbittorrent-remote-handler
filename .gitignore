@@ -4,3 +4,4 @@ publish/
 *.user
 config.json
 PROJECT_SESSION_SUMMARY.md
+config.json.tmp

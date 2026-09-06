@@ -1,0 +1,115 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using QBitRemoteHandler.Models;
+using QBitRemoteHandler.Services;
+using QBitRemoteHandler.UI;
+
+internal static class Tests
+{
+    private static int passed;
+    [STAThread]
+    private static void Main()
+    {
+        MetadataTests();
+        ApiTests().GetAwaiter().GetResult();
+        var config = JsonSerializer.Deserialize<AppConfig>("{\"StartPaused\":true}")!;
+        using var form = new AddTorrentForm(new TorrentSource("magnet:?xt=urn:btih:" + new string('a', 40), true), config, new ConfigStore());
+        var paused = Descendants(form).OfType<CheckBox>().Single(c => c.Text == "Add paused");
+        Check(!paused.Checked, "legacy saved paused value is ignored");
+        Check(!JsonSerializer.Serialize(config).Contains("StartPaused"), "paused state is not serialized");
+        Console.WriteLine($"Passed {passed} regression checks.");
+    }
+    private static IEnumerable<Control> Descendants(Control parent)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            yield return child;
+            foreach (var item in Descendants(child)) yield return item;
+        }
+    }
+    private static void Check(bool condition, string name)
+    {
+        if (!condition) throw new Exception("FAILED: " + name);
+        passed++;
+    }
+    private static void MetadataTests()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "qbit-tests-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var file = Path.Combine(directory, "fixture.torrent");
+            var info = "d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890e";
+            string tracker = "https://tracker.example/announce";
+            File.WriteAllText(file, "d8:announce" + tracker.Length + ":" + tracker + "4:info" + info + "e", Encoding.ASCII);
+            var metadata = TorrentMetadata.Read(TorrentSource.Parse(file));
+            var hash = Convert.ToHexString(SHA1.HashData(Encoding.ASCII.GetBytes(info))).ToLowerInvariant();
+            Check(metadata.Hashes.SequenceEqual(new[] { hash }), "v1 original info bytes hashed");
+            Check(metadata.Trackers.SequenceEqual(new[] { tracker }), "announce extracted");
+            var magnet = TorrentMetadata.Read(new("magnet:?xt=urn:btih:" + hash.ToUpperInvariant() + "&tr=" + Uri.EscapeDataString(tracker), true));
+            Check(magnet.Hashes.SequenceEqual(metadata.Hashes), "file and hex magnet share identity");
+            Check(magnet.Trackers.SequenceEqual(metadata.Trackers), "magnet tracker decoded");
+            var base32 = TorrentMetadata.Read(new("magnet:?xt=urn:btih:" + new string('A', 32), true));
+            Check(base32.Hashes.Single() == new string('0', 40), "base32 magnet decoded");
+            var v2info = "d9:file treede12:meta versioni2e4:name1:xe";
+            File.WriteAllText(file, "d4:info" + v2info + "e", Encoding.ASCII);
+            var v2 = TorrentMetadata.Read(new(file, false));
+            var v2hash = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(v2info))).ToLowerInvariant();
+            Check(v2.Hashes.SequenceEqual(new[] { v2hash }), "v2 SHA256 identity");
+            Check(TorrentMetadata.Read(new("magnet:?xt=urn:btmh:1220" + v2hash, true)).Hashes.Single() == v2hash, "v2 magnet identity");
+            var hybridInfo = "d12:meta versioni2e6:pieces0:e";
+            File.WriteAllText(file, "d4:info" + hybridInfo + "e", Encoding.ASCII);
+            Check(TorrentMetadata.Read(new(file, false)).Hashes.Length == 2, "hybrid has both identities");
+            foreach (var invalid in new[] { "", "d4:info", "d4:info99999999:xe", "d4:infode4:infodee", "d4:infodeejunk", new string('l', 70) })
+            {
+                File.WriteAllText(file, invalid);
+                bool rejected = false;
+                try { TorrentMetadata.Read(new(file, false)); } catch (ArgumentException) { rejected = true; }
+                Check(rejected, "malformed metadata rejected");
+            }
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+    private static async Task ApiTests()
+    {
+        string hash = new('a', 40);
+        var metadata = new TorrentMetadata([hash], ["https://tracker.example/old", "https://tracker.example/new"]);
+        var requests = new List<(string Path, string Body)>();
+        using var client = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(async request =>
+        {
+            var path = request.RequestUri!.PathAndQuery;
+            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync();
+            requests.Add((path, body));
+            return Json(path switch
+            {
+                "/api/v2/torrents/info?filter=all" => "[{\"hash\":\"" + hash + "\",\"name\":\"Existing\",\"category\":\"Different category\"}]",
+                var p when p.StartsWith("/api/v2/torrents/trackers?") => "[{\"url\":\"https://tracker.example/old\"}]",
+                _ => ""
+            });
+        }));
+        var existing = await client.FindExistingAsync(metadata);
+        Check(existing?.Category == "Different category", "duplicate found across categories");
+        await client.RefreshTrackersAsync(existing!, metadata);
+        var update = requests.Single(r => r.Path.EndsWith("/addTrackers"));
+        Check(Uri.UnescapeDataString(update.Body).Contains("https://tracker.example/new") && !update.Body.Contains("old"), "only missing tracker added");
+        Check(requests.Last() == ("/api/v2/torrents/reannounce", "hashes=" + hash), "reannounce targets existing hash");
+        Check(requests.Count == 4 && requests.All(r => !r.Path.EndsWith("/add") && !r.Body.Contains("category=") && !r.Body.Contains("stopped=")), "refresh sends no torrent or state changes");
+        using var empty = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(_ => Task.FromResult(Json("[]"))));
+        Check(await empty.FindExistingAsync(metadata) is null, "new torrent has no duplicate");
+        string v2 = new('b', 64);
+        using var truncated = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(_ => Task.FromResult(Json("[{\"hash\":\"" + v2[..40] + "\"}]"))));
+        Check(await truncated.FindExistingAsync(new([v2], [])) is not null, "v2 truncated server ID matches");
+        using var conflict = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict))));
+        bool caught = false;
+        try { await conflict.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false); }
+        catch (TorrentConflictException) { caught = true; }
+        Check(caught, "409 stays distinguishable from other failures");
+    }
+    private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
+    private sealed class FakeHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
+    }
+}

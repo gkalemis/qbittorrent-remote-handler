@@ -8,7 +8,6 @@ public sealed class AppConfig
     public string DefaultCategory { get; set; } = "";
     public string DefaultSavePath { get; set; } = "/downloads/uncategorized";
     public string[] DefaultTags { get; set; } = [];
-    public bool StartPaused { get; set; }
     public bool RememberLastCategory { get; set; } = true;
 }
 

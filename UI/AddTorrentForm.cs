@@ -31,7 +31,7 @@ public sealed class AddTorrentForm : Form
 
         savePath.Text = config.DefaultSavePath;
         tags.Text = string.Join(", ", config.DefaultTags);
-        paused.Checked = config.StartPaused;
+        paused.Checked = false;
         category.SelectedIndexChanged += (_, _) => UpdatePathState();
         add.Click += async (_, _) => await AddAsync();
         var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
@@ -81,7 +81,8 @@ public sealed class AddTorrentForm : Form
     private void UpdatePathState()
     {
         var selected = category.SelectedItem?.ToString() ?? "";
-        var categorized = selected != "(No category)" && categories.TryGetValue(selected, out var path);
+        string? path = null;
+        var categorized = selected != "(No category)" && categories.TryGetValue(selected, out path);
         if (categorized) savePath.Text = path!;
         else if (!savePath.Enabled) savePath.Text = config.DefaultSavePath;
         savePath.Enabled = !categorized;
@@ -95,9 +96,26 @@ public sealed class AddTorrentForm : Form
             add.Enabled = false;
             var selected = category.SelectedItem?.ToString() ?? "";
             if (selected == "(No category)") selected = "";
-            await client.AddAsync(source, selected, savePath.Text, tags.Text, paused.Checked);
+            var metadata = TorrentMetadata.Read(source);
+            var existing = await client.FindExistingAsync(metadata);
+            if (existing is not null)
+            {
+                await OfferTrackerRefreshAsync(existing, metadata);
+                return;
+            }
+            try
+            {
+                await client.AddAsync(source, selected, savePath.Text, tags.Text, paused.Checked);
+            }
+            catch (TorrentConflictException)
+            {
+                // Another client may have added it after our initial check.
+                existing = await client.FindExistingAsync(metadata);
+                if (existing is null) throw;
+                await OfferTrackerRefreshAsync(existing, metadata);
+                return;
+            }
             if (config.RememberLastCategory) config.DefaultCategory = selected;
-            config.StartPaused = paused.Checked;
             store.Save(config);
             DialogResult = DialogResult.OK;
             Close();
@@ -107,6 +125,21 @@ public sealed class AddTorrentForm : Form
             add.Enabled = true;
             MessageBox.Show(this, ex.Message, "Unable to add torrent", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        finally { if (!IsDisposed) add.Enabled = true; }
+    }
+
+    private async Task OfferTrackerRefreshAsync(ExistingTorrent existing, TorrentMetadata metadata)
+    {
+        var currentCategory = string.IsNullOrEmpty(existing.Category) ? "(No category)" : existing.Category;
+        var answer = MessageBox.Show(this,
+            $"This torrent already exists:\n{existing.Name}\nCategory: {currentCategory}\n\nRefresh trackers only?\nAny new trackers will be added and a reannounce requested.\nCategory, save path, and paused/running state will stay unchanged.",
+            "Torrent already exists", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (answer != DialogResult.Yes) return;
+        await client!.RefreshTrackersAsync(existing, metadata);
+        MessageBox.Show(this, "Trackers updated and reannounce requested.", "Trackers refreshed",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
+        DialogResult = DialogResult.OK;
+        Close();
     }
 
     protected override void Dispose(bool disposing)
