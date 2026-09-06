@@ -34,7 +34,8 @@ public sealed class AddTorrentForm : Form
         paused.Checked = false;
         category.SelectedIndexChanged += (_, _) => UpdatePathState();
         add.Click += async (_, _) => await AddAsync();
-        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel, CausesValidation = false };
+        cancel.Click += (_, _) => Close();
         var settings = new Button { Text = "Settings", AutoSize = true };
         settings.Click += (_, _) => { using var form = new SettingsForm(config, store); form.ShowDialog(this); };
 

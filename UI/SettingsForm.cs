@@ -32,7 +32,8 @@ public sealed class SettingsForm : Form
 
         var test = new Button { Text = "Test connection", AutoSize = true };
         var save = new Button { Text = "Save", AutoSize = true };
-        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var cancel = new Button { Text = "Cancel", AutoSize = true, DialogResult = DialogResult.Cancel, CausesValidation = false };
+        cancel.Click += (_, _) => Close();
         test.Click += async (_, _) => await TestAsync();
         save.Click += (_, _) => SaveSettings();
 
