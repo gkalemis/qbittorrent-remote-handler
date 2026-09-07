@@ -50,10 +50,10 @@ public sealed class QBittorrentClient : IDisposable
         return await response.Content.ReadFromJsonAsync<string[]>() ?? [];
     }
 
-    public async Task<ExistingTorrent?> FindExistingAsync(TorrentMetadata metadata)
+    public async Task<ExistingTorrent?> FindExistingAsync(TorrentMetadata metadata, CancellationToken cancellationToken = default)
     {
         // Deliberately omit category filters: identity is global across the server.
-        using var response = await client.GetAsync("api/v2/torrents/info?filter=all");
+        using var response = await client.GetAsync("api/v2/torrents/info?filter=all", cancellationToken);
         EnsureSuccess(response, "duplicate check");
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         foreach (var torrent in json.RootElement.EnumerateArray())
@@ -95,6 +95,7 @@ public sealed class QBittorrentClient : IDisposable
     public async Task AddAsync(TorrentSource source, string category, string savePath,
         string tags, bool startPaused)
     {
+        var metadata = TorrentMetadata.Read(source);
         using var form = new MultipartFormDataContent();
         if (source.IsMagnet)
             form.Add(new StringContent(source.Value), "urls");
@@ -121,8 +122,27 @@ public sealed class QBittorrentClient : IDisposable
         using var response = await client.PostAsync("api/v2/torrents/add", form);
         if (response.StatusCode == HttpStatusCode.Conflict) throw new TorrentConflictException();
         EnsureSuccess(response, "torrent submission");
-        if ((await response.Content.ReadAsStringAsync()).Trim() != "Ok.")
-            throw new InvalidOperationException("qBittorrent did not confirm that the torrent was added. The local file has been kept.");
+        var acknowledgement = (await response.Content.ReadAsStringAsync()).Trim();
+        if (acknowledgement.Equals("Ok.", StringComparison.OrdinalIgnoreCase)) return;
+        if (acknowledgement.Equals("Fails.", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("qBittorrent rejected the torrent. The local file has been kept.");
+
+        // Some server versions return an empty/different success response. Never
+        // repeat the POST: confirm identity through read-only queries instead.
+        using var confirmationTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(1000, confirmationTimeout.Token);
+                if (await FindExistingAsync(metadata, confirmationTimeout.Token) is not null) return;
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+        {
+            // An inconclusive check must never permit local-file deletion.
+        }
+        throw new InvalidOperationException("The request was sent, but the torrent could not be confirmed yet. Check the WebUI before retrying. The local file has been kept.");
     }
 
     private static void EnsureSuccess(HttpResponseMessage response, string operation)

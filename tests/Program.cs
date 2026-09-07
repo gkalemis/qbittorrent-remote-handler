@@ -14,6 +14,7 @@ internal static class Tests
     {
         CleanupTests();
         MetadataTests();
+        SynchronizationContext.SetSynchronizationContext(null);
         ApiTests().GetAwaiter().GetResult();
         var config = JsonSerializer.Deserialize<AppConfig>("{\"StartPaused\":true}")!;
         using var form = new AddTorrentForm(new TorrentSource("magnet:?xt=urn:btih:" + new string('a', 40), true), config, new ConfigStore());
@@ -142,12 +143,25 @@ internal static class Tests
         Check(caught, "409 stays distinguishable from other failures");
         foreach (var body in new[] { "Fails.", "", "Ok." })
         {
-            using var reply = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(_ => Task.FromResult(Json(body))));
+            using var reply = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(request => Task.FromResult(Json(request.Method == HttpMethod.Post ? body : "[]"))));
             bool success = true;
             try { await reply.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false); }
             catch (InvalidOperationException) { success = false; }
             Check(success == (body == "Ok."), "submission requires explicit success acknowledgement");
         }
+        foreach (var body in new[] { "", "accepted" })
+        {
+            int posts = 0, reads = 0;
+            using var delayed = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(request =>
+            {
+                if (request.Method == HttpMethod.Post) { posts++; return Task.FromResult(Json(body)); }
+                reads++;
+                return Task.FromResult(Json(reads < 2 ? "[]" : "[{\"hash\":\"" + hash + "\"}]"));
+            }));
+            await delayed.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false);
+            Check(posts == 1 && reads == 2, "delayed hash confirmation succeeds without resubmitting");
+        }
+
     }
     private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
     private sealed class FakeHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
