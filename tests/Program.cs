@@ -16,6 +16,7 @@ internal static class Tests
         MetadataTests();
         SynchronizationContext.SetSynchronizationContext(null);
         ApiTests().GetAwaiter().GetResult();
+        SleepingServerTests().GetAwaiter().GetResult();
         var config = JsonSerializer.Deserialize<AppConfig>("{\"StartPaused\":true}")!;
         using var form = new AddTorrentForm(new TorrentSource("magnet:?xt=urn:btih:" + new string('a', 40), true), config, new ConfigStore());
         var paused = Descendants(form).OfType<CheckBox>().Single(c => c.Text == "Add paused");
@@ -163,6 +164,43 @@ internal static class Tests
         }
 
     }
+    private static async Task SleepingServerTests()
+    {
+        string hash = new('c', 40);
+        foreach (var failure in new[] { "timeout", "network", "gateway" })
+        {
+            int posts = 0, reads = 0;
+            var messages = new List<string>();
+            using var client = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(request =>
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    posts++;
+                    if (failure == "timeout") throw new TaskCanceledException("Simulated timeout");
+                    if (failure == "network") throw new HttpRequestException("Simulated connection loss");
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
+                }
+                if (++reads == 1) throw new HttpRequestException("Still waking up");
+                return Task.FromResult(Json("[{\"hash\":\"" + hash + "\"}]"));
+            }));
+            await client.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false, messages.Add);
+            Check(posts == 1 && reads == 2, "uncertain submission confirms without duplicate POST: " + failure);
+            Check(messages.Count == 2 && messages.All(m => m.StartsWith("Waiting for server")), "waiting and confirmation progress reported");
+        }
+        int cancelledReads = 0;
+        using var cancellation = new CancellationTokenSource();
+        using var cancelledClient = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(request =>
+        {
+            if (request.Method == HttpMethod.Post) { cancellation.Cancel(); throw new TaskCanceledException(); }
+            cancelledReads++;
+            return Task.FromResult(Json("[]"));
+        }));
+        bool cancelled = false;
+        try { await cancelledClient.AddAsync(new("magnet:?xt=urn:btih:" + hash, true), "", "", "", false, cancellationToken: cancellation.Token); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled && cancelledReads == 0, "closing cancels waiting rather than starting confirmation");
+    }
+
     private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body) };
     private sealed class FakeHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {

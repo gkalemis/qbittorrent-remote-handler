@@ -59,10 +59,17 @@ checked each time. Uncheck it to keep that one file; the choice is not saved.
 The checkbox is omitted for magnet links. Only the source `.torrent` file is
 deleted, never the downloaded content. Deletion is permanent.
 
-For empty or unrecognized successful HTTP responses, the handler checks for the
-torrent hash up to six times, with one-second intervals and a ten-second timeout.
-It does not resubmit the torrent. If confirmation remains inconclusive, the local
-file is kept and the dialog asks you to check the WebUI before retrying.
+Server requests allow up to 120 seconds so a server with sleeping disks has time
+to respond. The Add dialog displays **Waiting for server...** while submitting.
+After a submission timeout, connection loss, server error, or unrecognized
+successful response, the handler checks the torrent hash with read-only queries:
+two-second intervals, ten seconds per query and a sixty-second
+overall confirmation limit. Transient lookup failures are retried within that
+limit. The add request is never resent automatically.
+
+If confirmation remains inconclusive, the app keeps the local file and asks you
+to check the WebUI before retrying. Closing the dialog stops waiting and keeps
+the file; it cannot undo a request the server has already received.
 
 A file is removed only after a confirmed add or an approved, successful tracker
 refresh. Cancelling, declining a refresh, or a failed operation keeps the file.

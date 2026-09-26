@@ -9,6 +9,8 @@ public sealed class AddTorrentForm : Form
     private readonly AppConfig config;
     private readonly ConfigStore store;
     private QBittorrentClient? client;
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(420, 0) };
     private readonly ComboBox category = new() { Width = 300, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly TextBox savePath = new() { Width = 300 };
     private readonly TextBox tags = new() { Width = 300 };
@@ -51,6 +53,7 @@ public sealed class AddTorrentForm : Form
         if (!source.IsMagnet) layout.Controls.Add(removeFile, 1, 5);
         var buttons = new FlowLayoutPanel { AutoSize = true };
         buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, source.IsMagnet ? 5 : 6);
+        layout.Controls.Add(status, 1, source.IsMagnet ? 6 : 7);
         Controls.Add(layout);
         AcceptButton = add;
         CancelButton = cancel;
@@ -79,7 +82,7 @@ public sealed class AddTorrentForm : Form
             if (availableTags.Length > 0 && tags.Text.Length == 0) tags.PlaceholderText = string.Join(", ", availableTags);
             add.Enabled = true;
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Connection failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ex.Message, "Connection failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
     private void UpdatePathState()
@@ -98,11 +101,13 @@ public sealed class AddTorrentForm : Form
         try
         {
             add.Enabled = false;
+            status.Text = "Waiting for server... checking for an existing torrent.";
             var selected = category.SelectedItem?.ToString() ?? "";
             if (selected == "(No category)") selected = "";
             cleanup = TorrentFileCleanup.Capture(source);
             var metadata = TorrentMetadata.Read(source);
-            var existing = await client.FindExistingAsync(metadata);
+            var existing = await client.FindExistingAsync(metadata, lifetime.Token);
+            if (IsDisposed) return;
             if (existing is not null)
             {
                 await OfferTrackerRefreshAsync(existing, metadata);
@@ -110,12 +115,14 @@ public sealed class AddTorrentForm : Form
             }
             try
             {
-                await client.AddAsync(source, selected, savePath.Text, tags.Text, paused.Checked);
+                await client.AddAsync(source, selected, savePath.Text, tags.Text, paused.Checked,
+                    message => { if (!IsDisposed) status.Text = message; }, lifetime.Token);
             }
             catch (TorrentConflictException)
             {
                 // Another client may have added it after our initial check.
-                existing = await client.FindExistingAsync(metadata);
+                existing = await client.FindExistingAsync(metadata, lifetime.Token);
+                if (IsDisposed) return;
                 if (existing is null) throw;
                 await OfferTrackerRefreshAsync(existing, metadata);
                 return;
@@ -132,10 +139,12 @@ public sealed class AddTorrentForm : Form
         }
         catch (Exception ex)
         {
-            add.Enabled = true;
-            MessageBox.Show(this, ex.Message, "Unable to add torrent", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (IsDisposed || lifetime.IsCancellationRequested) return;
+            MessageBox.Show(this, ex.Message,
+                ex is SubmissionUnconfirmedException ? "Submission not confirmed" : "Unable to add torrent",
+                MessageBoxButtons.OK, ex is SubmissionUnconfirmedException ? MessageBoxIcon.Warning : MessageBoxIcon.Error);
         }
-        finally { if (!IsDisposed) add.Enabled = true; }
+        finally { if (!IsDisposed) { add.Enabled = true; status.Text = ""; } }
     }
 
     private async Task OfferTrackerRefreshAsync(ExistingTorrent existing, TorrentMetadata metadata)
@@ -165,7 +174,7 @@ public sealed class AddTorrentForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) client?.Dispose();
+        if (disposing) { lifetime.Cancel(); client?.Dispose(); }
         base.Dispose(disposing);
     }
 }
