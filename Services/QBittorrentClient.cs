@@ -43,6 +43,29 @@ public sealed class QBittorrentClient : IDisposable
             p => p.Value.TryGetProperty("savePath", out var path) ? path.GetString() ?? "" : "");
     }
 
+    public async Task<(long Bytes, bool ExactPath)?> GetFreeSpaceAsync(string path, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            path = (await client.GetStringAsync("api/v2/app/defaultSavePath", token)).Trim();
+
+        if (Path.IsPathFullyQualified(path) || path.StartsWith('/'))
+        {
+            using var response = await client.GetAsync("api/v2/app/getFreeSpaceAtPath?path=" + Uri.EscapeDataString(path), token);
+            if (response.IsSuccessStatusCode &&
+                long.TryParse(await response.Content.ReadAsStringAsync(token), out var bytes) && bytes >= 0)
+                return (bytes, true);
+        }
+
+        // Older servers only expose the Web UI's general disk reading.
+        using var data = await client.GetFromJsonAsync<JsonDocument>("api/v2/sync/maindata?rid=0", token);
+        if (data?.RootElement.ValueKind == JsonValueKind.Object &&
+            data.RootElement.TryGetProperty("server_state", out var state) && state.ValueKind == JsonValueKind.Object &&
+            state.TryGetProperty("free_space_on_disk", out var free) && free.ValueKind == JsonValueKind.Number &&
+            free.TryGetInt64(out var value) && value >= 0)
+            return (value, false);
+        return null;
+    }
+
     public async Task<string[]> GetTagsAsync()
     {
         using var response = await client.GetAsync("api/v2/torrents/tags");

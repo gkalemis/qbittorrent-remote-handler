@@ -4,7 +4,7 @@ using QBitRemoteHandler.Models;
 
 namespace QBitRemoteHandler.Services;
 
-public sealed record TorrentMetadata(string[] Hashes, string[] Trackers)
+public sealed record TorrentMetadata(string[] Hashes, string[] Trackers, long? TotalBytes = null)
 {
     public static TorrentMetadata Read(TorrentSource source)
     {
@@ -28,19 +28,52 @@ public sealed record TorrentMetadata(string[] Hashes, string[] Trackers)
         if (root.TryGetValue("announce-list", out var tiers) && tiers is List<object> list)
             foreach (var tier in list.OfType<List<object>>())
                 foreach (var tracker in tier.OfType<byte[]>()) trackers.Add(Encoding.UTF8.GetString(tracker));
-        return new(hashes.ToArray(), CleanTrackers(trackers));
+        return new(hashes.ToArray(), CleanTrackers(trackers), ReadSize(info));
+    }
+
+    private static long? ReadSize(Dictionary<string, object> info)
+    {
+        if (info.GetValueOrDefault("file tree") is Dictionary<string, object> tree)
+            return SumFiles(tree.Values, true);
+        if (info.GetValueOrDefault("files") is List<object> files)
+            return SumFiles(files, false);
+        return FileSize(info);
+    }
+
+    private static long? FileSize(Dictionary<string, object> file)
+    {
+        if (file.GetValueOrDefault("attr") is byte[] attr && attr.Contains((byte)'p')) return 0;
+        return file.GetValueOrDefault("length") is long length && length >= 0 ? length : null;
+    }
+
+    private static long? SumFiles(IEnumerable<object> entries, bool tree)
+    {
+        long? total = null;
+        foreach (var entry in entries)
+        {
+            if (entry is not Dictionary<string, object> node) return null;
+            var size = !tree ? FileSize(node) :
+                node.GetValueOrDefault("") is Dictionary<string, object> leaf ? FileSize(leaf) : SumFiles(node.Values, true);
+            if (size is null || size > long.MaxValue - (total ?? 0)) return null;
+            total = (total ?? 0) + size;
+        }
+        return total;
     }
 
     private static TorrentMetadata ReadMagnet(string value)
     {
         var hashes = new List<string>();
         var trackers = new List<string>();
+        long? size = null;
         foreach (var part in new Uri(value).Query.TrimStart('?').Split('&'))
         {
             var pair = part.Split('=', 2);
             if (pair.Length != 2) continue;
             var key = Uri.UnescapeDataString(pair[0]);
             var text = Uri.UnescapeDataString(pair[1].Replace('+', ' '));
+            if (key.Equals("xl", StringComparison.OrdinalIgnoreCase) &&
+                long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
+                size = length;
             if (key.Equals("tr", StringComparison.OrdinalIgnoreCase)) trackers.Add(text);
             if (!key.Equals("xt", StringComparison.OrdinalIgnoreCase)) continue;
             if (text.StartsWith("urn:btih:", StringComparison.OrdinalIgnoreCase))
@@ -56,7 +89,7 @@ public sealed record TorrentMetadata(string[] Hashes, string[] Trackers)
             }
         }
         if (hashes.Count == 0) throw new ArgumentException("The magnet link has no supported torrent hash.");
-        return new(hashes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), CleanTrackers(trackers));
+        return new(hashes.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), CleanTrackers(trackers), size);
     }
 
     private static string DecodeBase32(string text)

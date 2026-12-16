@@ -10,6 +10,8 @@ public sealed class AddTorrentForm : Form
     private readonly ConfigStore store;
     private QBittorrentClient? client;
     private readonly CancellationTokenSource lifetime = new();
+    private readonly Label freeSpace = new() { AutoSize = true, Text = "Checking..." };
+    private CancellationTokenSource? spaceRequest;
     private readonly Label status = new() { AutoSize = true, MaximumSize = new Size(420, 0) };
     private readonly ComboBox category = new() { Width = 300, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly TextBox savePath = new() { Width = 300 };
@@ -46,18 +48,70 @@ public sealed class AddTorrentForm : Form
         var sourceText = new TextBox { Width = 420, ReadOnly = true, Text = DisplaySource() };
         var layout = new TableLayoutPanel { Padding = new Padding(12), AutoSize = true, ColumnCount = 2 };
         layout.Controls.Add(new Label { Text = "Torrent", AutoSize = true }, 0, 0); layout.Controls.Add(sourceText, 1, 0);
-        layout.Controls.Add(new Label { Text = "Category", AutoSize = true }, 0, 1); layout.Controls.Add(category, 1, 1);
-        layout.Controls.Add(new Label { Text = "Save path", AutoSize = true }, 0, 2); layout.Controls.Add(savePath, 1, 2);
-        layout.Controls.Add(new Label { Text = "Tags", AutoSize = true }, 0, 3); layout.Controls.Add(tags, 1, 3);
-        layout.Controls.Add(paused, 1, 4);
-        if (!source.IsMagnet) layout.Controls.Add(removeFile, 1, 5);
+        layout.Controls.Add(new Label { Text = "Size", AutoSize = true }, 0, 1);
+        layout.Controls.Add(new Label { Text = DisplaySize(), AutoSize = true }, 1, 1);
+        layout.Controls.Add(new Label { Text = "Free space", AutoSize = true }, 0, 2);
+        layout.Controls.Add(freeSpace, 1, 2);
+        layout.Controls.Add(new Label { Text = "Category", AutoSize = true }, 0, 3); layout.Controls.Add(category, 1, 3);
+        layout.Controls.Add(new Label { Text = "Save path", AutoSize = true }, 0, 4); layout.Controls.Add(savePath, 1, 4);
+        layout.Controls.Add(new Label { Text = "Tags", AutoSize = true }, 0, 5); layout.Controls.Add(tags, 1, 5);
+        layout.Controls.Add(paused, 1, 6);
+        if (!source.IsMagnet) layout.Controls.Add(removeFile, 1, 7);
         var buttons = new FlowLayoutPanel { AutoSize = true };
-        buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, source.IsMagnet ? 5 : 6);
-        layout.Controls.Add(status, 1, source.IsMagnet ? 6 : 7);
+        buttons.Controls.AddRange([settings, add, cancel]); layout.Controls.Add(buttons, 1, source.IsMagnet ? 7 : 8);
+        layout.Controls.Add(status, 1, source.IsMagnet ? 8 : 9);
         Controls.Add(layout);
         AcceptButton = add;
         CancelButton = cancel;
         Shown += async (_, _) => await LoadRemoteDataAsync();
+    }
+
+    private string DisplaySize()
+    {
+        try
+        {
+            if (TorrentMetadata.Read(source).TotalBytes is not long bytes) return "Unknown";
+            return FormatBytes(bytes);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or FormatException)
+        {
+            return "Unknown";
+        }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        string[] units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+        double size = bytes;
+        int unit = 0;
+        while (size >= 1024) { size /= 1024; unit++; }
+        return $"{size:0.##} {units[unit]}";
+    }
+
+    private async Task RefreshSpaceAsync()
+    {
+        if (client is null || lifetime.IsCancellationRequested) return;
+        spaceRequest?.Cancel();
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        spaceRequest = request;
+        freeSpace.Text = "Checking...";
+        try
+        {
+            await Task.Delay(350, request.Token);
+            var result = await client.GetFreeSpaceAsync(savePath.Text, request.Token);
+            if (!request.IsCancellationRequested)
+                freeSpace.Text = result is { } space
+                    ? FormatBytes(space.Bytes) + (space.ExactPath ? "" : " (server overview)")
+                    : "Unknown";
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or IOException or FormatException)
+        {
+            if (!request.IsCancellationRequested) freeSpace.Text = "Unknown";
+        }
+        finally
+        {
+            if (spaceRequest == request) spaceRequest = null;
+        }
     }
 
     private string DisplaySource()
@@ -81,6 +135,8 @@ public sealed class AddTorrentForm : Form
             category.SelectedItem = categories.ContainsKey(wanted) ? wanted : "(No category)";
             if (availableTags.Length > 0 && tags.Text.Length == 0) tags.PlaceholderText = string.Join(", ", availableTags);
             add.Enabled = true;
+            savePath.TextChanged += async (_, _) => await RefreshSpaceAsync();
+            await RefreshSpaceAsync();
         }
         catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ex.Message, "Connection failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }

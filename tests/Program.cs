@@ -89,6 +89,13 @@ internal static class Tests
             Check(magnet.Trackers.SequenceEqual(metadata.Trackers), "magnet tracker decoded");
             var base32 = TorrentMetadata.Read(new("magnet:?xt=urn:btih:" + new string('A', 32), true));
             Check(base32.Hashes.Single() == new string('0', 40), "base32 magnet decoded");
+            Check(metadata.TotalBytes == 1 && magnet.TotalBytes is null, "single file and unknown magnet size");
+            using var preview = new AddTorrentForm(new("magnet:?xt=urn:btih:" + hash + "&xl=1073741824", true), new(), new());
+            Check(Descendants(preview).Any(c => c.Text == "1 GiB"), "magnet size shown before login");
+            File.WriteAllText(file, "d4:infod5:filesld6:lengthi5eed6:lengthi8eed4:attr1:p6:lengthi3eeeee");
+            Check(TorrentMetadata.Read(new(file, false)).TotalBytes == 13, "sum files excluding padding");
+            File.WriteAllText(file, "d4:infod9:file treed1:ad1:bd0:d6:lengthi42eeeee12:meta versioni2eee");
+            Check(TorrentMetadata.Read(new(file, false)).TotalBytes == 42, "nested v2 file size");
             var v2info = "d9:file treede12:meta versioni2e4:name1:xe";
             File.WriteAllText(file, "d4:info" + v2info + "e", Encoding.ASCII);
             var v2 = TorrentMetadata.Read(new(file, false));
@@ -112,6 +119,18 @@ internal static class Tests
     {
         string hash = new('a', 40);
         var metadata = new TorrentMetadata([hash], ["https://tracker.example/old", "https://tracker.example/new"]);
+        using var disk = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" },
+            new FakeHandler(request => Task.FromResult(Json(request.RequestUri!.PathAndQuery switch
+            {
+                "/api/v2/app/defaultSavePath" => "/files/a & b",
+                "/api/v2/app/getFreeSpaceAtPath?path=%2Ffiles%2Fa%20%26%20b" => "4294967296",
+                "/api/v2/app/getFreeSpaceAtPath?path=%2Ffull" => "0",
+                "/api/v2/sync/maindata?rid=0" => """{"server_state":{"free_space_on_disk":123}}""",
+                _ => "-1"
+            }))));
+        Check(await disk.GetFreeSpaceAsync("", default) == (4294967296L, true), "default folder and encoded path");
+        Check(await disk.GetFreeSpaceAsync("/full", default) == (0L, true), "zero space is valid");
+        Check(await disk.GetFreeSpaceAsync("/other", default) == (123L, false), "general reading is marked separately");
         var requests = new List<(string Path, string Body)>();
         using var client = new QBittorrentClient(new AppConfig { ServerUrl = "https://server.example/" }, new FakeHandler(async request =>
         {

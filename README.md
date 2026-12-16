@@ -80,6 +80,13 @@ it was kept without retrying the successful server operation.
 
 - **Add paused** starts unchecked for every dialog. Checking it affects only
   that submission; the choice is not saved, and old saved values are ignored.
+- **Size** shows the total payload size for v1, v2 and hybrid torrents.
+  Magnet links show **Unknown** unless they include an exact length (`xl`).
+- **Free space** checks the remote save path when the dialog opens and
+  when the path changes. **Server overview** means qBittorrent returned a
+  general disk reading that may differ from the selected destination.
+  If no reading is available, the dialog shows **Unknown**. The check
+  runs in the background and does not prevent adding a torrent.
 - Selecting a category displays its remote save path and disables manual path
   editing. With no category, the configured default path is editable.
 - Category submissions use Automatic Torrent Management; uncategorized
